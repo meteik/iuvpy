@@ -1,19 +1,32 @@
 name: Generar pronóstico IUVPY
 
+# 3 corridas al día, cada una un rato DESPUÉS de que el modelo ya está disponible:
+#
+#   Modelo     Disponible (UTC)   Corre (UTC)   Hora Paraguay   Respaldo (UTC)
+#   CAMS 00Z   10:00              12:17         09:17           14:17
+#   GFS 12Z    19:00              20:17         17:17           22:17
+#   CAMS 12Z   22:00              23:17         20:17           01:17 (día siguiente)
+#
+# El respaldo solo actúa si la corrida principal no llegó a publicar (por ejemplo, si
+# GitHub descartó o atrasó el cron). Si ya está publicada, no hace nada.
+# Si no querés respaldo, borrá las tres líneas marcadas "respaldo".
+
 on:
   # Push solo republica la página con lo que hay en Drive (no gasta cuota de ADS).
   push:
     branches: [main]
     paths: ["site/**"]
   schedule:
-    # Minutos "raros" a propósito: a la hora en punto GitHub está más saturado.
-    - cron: "13 11 * * *" # CAMS 00Z
+    - cron: "17 12 * * *" # CAMS 00Z
+    - cron: "17 14 * * *" # CAMS 00Z (respaldo)
     - cron: "17 20 * * *" # GFS 12Z
-    - cron: "23 23 * * *" # CAMS 12Z
+    - cron: "17 22 * * *" # GFS 12Z (respaldo)
+    - cron: "17 23 * * *" # CAMS 12Z
+    - cron: "17 1 * * *"  # CAMS 12Z (respaldo)
   workflow_dispatch:
     inputs:
       modelo:
-        description: "Modelo a ejecutar"
+        description: "Modelo a generar ahora (ignora si ya está publicado)"
         required: true
         type: choice
         default: todos
@@ -30,9 +43,101 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  generar:
+  # ---------------------------------------------------------------------------
+  # Job liviano (~10 s): decide qué corrida generar y de qué fecha.
+  # ---------------------------------------------------------------------------
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 5
+    outputs:
+      cams00: ${{ steps.p.outputs.cams00 }}
+      gfs12: ${{ steps.p.outputs.gfs12 }}
+      cams12: ${{ steps.p.outputs.cams12 }}
+      d_cams00: ${{ steps.p.outputs.d_cams00 }}
+      d_gfs12: ${{ steps.p.outputs.d_gfs12 }}
+      d_cams12: ${{ steps.p.outputs.d_cams12 }}
+      publicar: ${{ steps.p.outputs.publicar }}
+
+    steps:
+      - name: Keepalive del cron (1 vez al día)
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%H)" = "12" ]; then
+            gh workflow enable "${{ github.workflow }}" --repo "${{ github.repository }}"
+          fi
+
+      - name: Decidir qué generar
+        id: p
+        env:
+          EVENTO: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+          MODELO: ${{ inputs.modelo }}
+          # Hora UTC (del día de la corrida) desde la cual el dato ya está disponible.
+          # Con esto se calcula la fecha correcta aunque el cron se atrase.
+          DISP_CAMS00: "10"
+          DISP_GFS12: "19"
+          DISP_CAMS12: "22"
+        run: |
+          set -u
+          ahora=$(date -u +%s)
+          estado=$(curl -fsS --max-time 20 "https://meteik.github.io/iuvpy/status.json?t=$ahora" 2>/dev/null || true)
+          echo "$estado" | jq -e . >/dev/null 2>&1 || estado='{}'
+
+          # Qué modelo corresponde al cron que disparó este run.
+          modelo_cron=""
+          case "$CRON" in
+            "17 12 * * *"|"17 14 * * *") modelo_cron=cams00 ;;
+            "17 20 * * *"|"17 22 * * *") modelo_cron=gfs12 ;;
+            "17 23 * * *"|"17 1 * * *")  modelo_cron=cams12 ;;
+          esac
+
+          publicar=false
+
+          # $1=id  $2=clave en status.json  $3=hora Z (0 o 12)  $4=hora UTC de disponibilidad
+          evaluar() {
+            local id="$1" clave="$2" hora="$3" disp="$4"
+            local hh fecha pub hacer=false
+            hh=$(printf '%02d' "$hora")
+            fecha=$(date -u -d "-${disp} hours" +%Y%m%d)
+            pub=$(echo "$estado" | jq -r --arg k "$clave" '(.[$k].run_date // "") + "_" + (.[$k].run_hour_utc // "")')
+
+            if [ "$EVENTO" = "workflow_dispatch" ]; then
+              if [ "$MODELO" = "todos" ] || [ "$MODELO" = "$id" ]; then hacer=true; fi
+            elif [ "$EVENTO" = "schedule" ] && [ "$modelo_cron" = "$id" ]; then
+              if [ "$pub" = "${fecha}_${hh}" ]; then
+                echo "$id: corrida $fecha ${hh}Z ya publicada; nada que hacer"
+              else
+                hacer=true
+              fi
+            fi
+
+            echo "$id=$hacer" >> "$GITHUB_OUTPUT"
+            echo "d_$id=$fecha" >> "$GITHUB_OUTPUT"
+            if [ "$hacer" = "true" ]; then publicar=true; fi
+            echo "$id: hacer=$hacer (corrida $fecha ${hh}Z, publicada='$pub')"
+          }
+
+          evaluar cams00 cams_00 0  "$DISP_CAMS00"
+          evaluar gfs12  gfs     12 "$DISP_GFS12"
+          evaluar cams12 cams_12 12 "$DISP_CAMS12"
+
+          case "$EVENTO:$MODELO" in
+            push:*|workflow_dispatch:solo_sitio) publicar=true ;;
+          esac
+
+          echo "publicar=$publicar" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Solo se ejecuta si hay una corrida para generar (o solo republicar el sitio).
+  # ---------------------------------------------------------------------------
+  generar:
+    needs: plan
+    if: needs.plan.outputs.publicar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -48,35 +153,6 @@ jobs:
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
-
-      - name: Decidir qué ejecutar
-        id: plan
-        env:
-          EVENTO: ${{ github.event_name }}
-          CRON: ${{ github.event.schedule }}
-          MODELO: ${{ inputs.modelo }}
-        run: |
-          c00=false; gfs=false; c12=false
-          case "$EVENTO" in
-            schedule)
-              case "$CRON" in
-                "13 11 * * *") c00=true ;;
-                "17 20 * * *") gfs=true ;;
-                "23 23 * * *") c12=true ;;
-              esac ;;
-            workflow_dispatch)
-              case "$MODELO" in
-                cams00) c00=true ;;
-                gfs12)  gfs=true ;;
-                cams12) c12=true ;;
-                todos)  c00=true; gfs=true; c12=true ;;
-              esac ;;
-          esac
-          echo "cams00=$c00" >> "$GITHUB_OUTPUT"
-          echo "gfs12=$gfs"  >> "$GITHUB_OUTPUT"
-          echo "cams12=$c12" >> "$GITHUB_OUTPUT"
-          echo "Plan: cams00=$c00 gfs12=$gfs cams12=$c12"
-          date -u
 
       - name: Configurar Python
         uses: actions/setup-python@v5
@@ -112,44 +188,70 @@ jobs:
             test -n "${!v}" || { echo "Falta secreto: $v"; exit 1; }
           done
 
-      # Cada modelo calcula SU fecha de corrida según cuánto tarda en existir el dato:
-      #   CAMS 00Z: ~11 h | GFS 12Z: 12 h + ~4 h = 16 h | CAMS 12Z: 12 h + ~11 h = 23 h
-      # Así no importa si el cron se atrasa o si lo lanzás a mano a cualquier hora.
-      - name: Ejecutar modelos
+      # Hasta 3 intentos por modelo (10 min entre intentos) por si el dato se demora un poco.
+      - name: Generar modelos
         id: modelos
+        env:
+          HACER_CAMS00: ${{ needs.plan.outputs.cams00 }}
+          HACER_GFS12: ${{ needs.plan.outputs.gfs12 }}
+          HACER_CAMS12: ${{ needs.plan.outputs.cams12 }}
+          FECHA_CAMS00: ${{ needs.plan.outputs.d_cams00 }}
+          FECHA_GFS12: ${{ needs.plan.outputs.d_gfs12 }}
+          FECHA_CAMS12: ${{ needs.plan.outputs.d_cams12 }}
         run: |
-          fallos=0
-          correr() {  # $1=modelo  $2=hora Z  $3=horas hasta que el dato existe
-            local fecha intento
-            fecha=$(date -u -d "-$3 hours" +%Y%m%d)
-            for intento in 1 2 3 4; do
-              echo "::group::$1 ${2}Z, corrida $fecha (intento $intento)"
-              if IUVPY_MODEL="$1" RUN_HOUR="$2" RUN_DATE="$fecha" python run_iuvpy.py; then
+          modelos=0
+          exitos=0
+
+          correr() {  # $1=modelo  $2=hora Z  $3=fecha de corrida  $4=etiqueta
+            local intento
+            for intento in 1 2 3; do
+              echo "::group::$4, corrida $3 (intento $intento)"
+              if IUVPY_MODEL="$1" RUN_HOUR="$2" RUN_DATE="$3" python run_iuvpy.py; then
                 echo "::endgroup::"
                 return 0
               fi
               echo "::endgroup::"
-              if [ "$intento" -lt 4 ]; then
-                echo "Falló; reintento en 15 min (el dato puede no estar publicado aún)"
-                sleep 900
+              if [ "$intento" -lt 3 ]; then
+                echo "Falló; reintento en 10 min"
+                sleep 600
               fi
             done
-            echo "::error::Falló $1 ${2}Z para la corrida $fecha"
+            echo "::error::$4 (corrida $3) falló tras 3 intentos"
             return 1
           }
 
-          if [ "${{ steps.plan.outputs.cams00 }}" = "true" ]; then correr cams 00 11 || fallos=1; fi
-          if [ "${{ steps.plan.outputs.gfs12 }}"  = "true" ]; then correr gfs  12 16 || fallos=1; fi
-          if [ "${{ steps.plan.outputs.cams12 }}" = "true" ]; then correr cams 12 23 || fallos=1; fi
+          if [ "$HACER_CAMS00" = "true" ]; then
+            modelos=$(( modelos + 1 ))
+            if correr cams 00 "$FECHA_CAMS00" "CAMS 00Z"; then exitos=$(( exitos + 1 )); fi
+          fi
+          if [ "$HACER_GFS12" = "true" ]; then
+            modelos=$(( modelos + 1 ))
+            if correr gfs 12 "$FECHA_GFS12" "GFS 12Z"; then exitos=$(( exitos + 1 )); fi
+          fi
+          if [ "$HACER_CAMS12" = "true" ]; then
+            modelos=$(( modelos + 1 ))
+            if correr cams 12 "$FECHA_CAMS12" "CAMS 12Z"; then exitos=$(( exitos + 1 )); fi
+          fi
 
-          echo "fallos=$fallos" >> "$GITHUB_OUTPUT"
+          # Se publica si no había modelos (push/solo_sitio) o si al menos uno salió bien.
+          if [ "$modelos" -eq 0 ] || [ "$exitos" -gt 0 ]; then
+            echo "desplegar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desplegar=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$exitos" -lt "$modelos" ]; then
+            echo "fallos=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "fallos=0" >> "$GITHUB_OUTPUT"
+          fi
 
-      # Cuando no se ejecutó ningún modelo (push o solo_sitio), traer el estado de Drive.
+      # Cuando no se generó ningún modelo (push o solo_sitio), traer el estado de Drive.
       - name: Restaurar sitio desde Drive
-        if: steps.plan.outputs.cams00 != 'true' && steps.plan.outputs.gfs12 != 'true' && steps.plan.outputs.cams12 != 'true'
+        if: needs.plan.outputs.cams00 != 'true' && needs.plan.outputs.gfs12 != 'true' && needs.plan.outputs.cams12 != 'true'
         run: python -c "from drive_sync import download_site_state; download_site_state('site/maps', 'site')"
 
       - name: Verificar mapas
+        if: steps.modelos.outputs.desplegar == 'true'
         run: |
           set -e
           test -s site/index.html
@@ -161,9 +263,11 @@ jobs:
           ls -lh site/maps
 
       - name: Configurar GitHub Pages
+        if: steps.modelos.outputs.desplegar == 'true'
         uses: actions/configure-pages@v5
 
       - name: Subir artefacto GitHub Pages
+        if: steps.modelos.outputs.desplegar == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           name: github-pages
@@ -172,23 +276,17 @@ jobs:
 
       - name: Publicar GitHub Pages
         id: deployment
+        if: steps.modelos.outputs.desplegar == 'true'
         uses: actions/deploy-pages@v4
 
       - name: Mostrar URL
+        if: steps.modelos.outputs.desplegar == 'true'
         run: echo "IUVPY publicado en ${{ steps.deployment.outputs.page_url }}"
 
-      # Se publica igual (con los mapas anteriores), pero el run queda en ROJO
-      # para que GitHub te mande el aviso de falla por email.
+      # Se publica lo que sí salió bien, pero el run queda en ROJO si algún modelo falló,
+      # para que GitHub te avise por email.
       - name: Marcar falla si algún modelo falló
         if: steps.modelos.outputs.fallos == '1'
         run: |
-          echo "::error::Al menos un modelo falló; revisá el paso 'Ejecutar modelos'."
+          echo "::error::Algún modelo no se pudo generar; revisá el paso 'Generar modelos'."
           exit 1
-
-      # Evita que GitHub desactive los cron tras 60 días sin actividad en el repo.
-      - name: Keepalive del cron
-        if: always() && github.event_name == 'schedule'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow enable "${{ github.workflow }}" --repo "${{ github.repository }}"
