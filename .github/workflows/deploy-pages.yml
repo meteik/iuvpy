@@ -1,35 +1,36 @@
 name: Generar pronóstico IUVPY
 
-# Cada disparo (cron) revisa los 3 modelos y genera SOLO lo que falte y ya esté disponible.
-# Así cualquier corrida posterior "repara" a una anterior que haya fallado o se haya atrasado.
+# 3 corridas al día, cada una un rato DESPUÉS de que el modelo ya está disponible:
 #
-#   Modelo     Disponible (UTC)   Cron principal   Hora Paraguay   Respaldo (UTC)
-#   CAMS 00Z   10:00              12:17            09:17           14:17
-#   GFS 12Z    19:00              20:17            17:17           22:17
-#   CAMS 12Z   22:00              23:17            20:17           01:17 (día siguiente)
+#   Modelo     Disponible (UTC)   Corre (UTC)   Hora Paraguay   Respaldo (UTC)
+#   CAMS 00Z   10:00              12:17         09:17           14:17
+#   GFS 12Z    19:00              20:17         17:17           22:17
+#   CAMS 12Z   22:00              23:17         20:17           01:17 (día siguiente)
 #
-# Si ya está publicado, no hace nada (no gasta cuota de ADS).
+# El respaldo solo actúa si la corrida principal no llegó a publicar (por ejemplo, si
+# GitHub descartó o atrasó el cron). Si ya está publicada, no hace nada.
+# Si no querés respaldo, borrá las tres líneas marcadas "respaldo".
 
 on:
-  # Push solo republica la página con lo que hay en Drive.
+  # Push solo republica la página con lo que hay en Drive (no gasta cuota de ADS).
   push:
     branches: [main]
     paths: ["site/**"]
   schedule:
-    - cron: "17 12 * * *"
-    - cron: "17 14 * * *"
-    - cron: "17 20 * * *"
-    - cron: "17 22 * * *"
-    - cron: "17 23 * * *"
-    - cron: "17 1 * * *"
+    - cron: "17 12 * * *" # CAMS 00Z
+    - cron: "17 14 * * *" # CAMS 00Z (respaldo)
+    - cron: "17 20 * * *" # GFS 12Z
+    - cron: "17 22 * * *" # GFS 12Z (respaldo)
+    - cron: "17 23 * * *" # CAMS 12Z
+    - cron: "17 1 * * *"  # CAMS 12Z (respaldo)
   workflow_dispatch:
     inputs:
       modelo:
-        description: "todos = solo lo que falte | forzar_todos = regenera los 3 | uno = fuerza ese modelo"
+        description: "Modelo a generar ahora (ignora si ya está publicado)"
         required: true
         type: choice
         default: todos
-        options: [todos, forzar_todos, cams00, gfs12, cams12, solo_sitio]
+        options: [todos, cams00, gfs12, cams12, solo_sitio]
 
 permissions:
   contents: read
@@ -37,15 +38,13 @@ permissions:
   id-token: write
   actions: write # solo para el keepalive de cron
 
-# Una sola ejecución a la vez. Si se acumulan, queda la más nueva en espera; no se pierde nada
-# porque cada corrida vuelve a evaluar los 3 modelos.
 concurrency:
   group: iuvpy-pages
   cancel-in-progress: false
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Job liviano: decide qué generar y de qué fecha.
+  # Job liviano (~10 s): decide qué corrida generar y de qué fecha.
   # ---------------------------------------------------------------------------
   plan:
     runs-on: ubuntu-latest
@@ -72,11 +71,12 @@ jobs:
 
       - name: Decidir qué generar
         id: p
-        shell: bash
         env:
           EVENTO: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
           MODELO: ${{ inputs.modelo }}
           # Hora UTC (del día de la corrida) desde la cual el dato ya está disponible.
+          # Con esto se calcula la fecha correcta aunque el cron se atrase.
           DISP_CAMS00: "10"
           DISP_GFS12: "19"
           DISP_CAMS12: "22"
@@ -86,40 +86,38 @@ jobs:
           estado=$(curl -fsS --max-time 20 "https://meteik.github.io/iuvpy/status.json?t=$ahora" 2>/dev/null || true)
           echo "$estado" | jq -e . >/dev/null 2>&1 || estado='{}'
 
+          # Qué modelo corresponde al cron que disparó este run.
+          modelo_cron=""
+          case "$CRON" in
+            "17 12 * * *"|"17 14 * * *") modelo_cron=cams00 ;;
+            "17 20 * * *"|"17 22 * * *") modelo_cron=gfs12 ;;
+            "17 23 * * *"|"17 1 * * *")  modelo_cron=cams12 ;;
+          esac
+
           publicar=false
 
           # $1=id  $2=clave en status.json  $3=hora Z (0 o 12)  $4=hora UTC de disponibilidad
           evaluar() {
             local id="$1" clave="$2" hora="$3" disp="$4"
-            local hh fecha pf ph pub hacer=false
-
+            local hh fecha pub hacer=false
             hh=$(printf '%02d' "$hora")
-            # Última corrida cuyo dato ya debería estar disponible (aunque el cron se atrase).
             fecha=$(date -u -d "-${disp} hours" +%Y%m%d)
+            pub=$(echo "$estado" | jq -r --arg k "$clave" '(.[$k].run_date // "") + "_" + (.[$k].run_hour_utc // "")')
 
-            # Lo publicado actualmente (tolera "2026-12-02", "20261202", 0, "00", etc.)
-            pf=$(echo "$estado" | jq -r --arg k "$clave" '(.[$k].run_date // "") | tostring | gsub("-";"")')
-            ph=$(echo "$estado" | jq -r --arg k "$clave" '(.[$k].run_hour_utc // "") | tostring')
-            if [[ "$ph" =~ ^[0-9]+$ ]]; then ph=$(printf '%02d' "$((10#$ph))"); fi
-            pub="${pf}_${ph}"
-
-            case "$EVENTO" in
-              workflow_dispatch)
-                case "$MODELO" in
-                  forzar_todos) hacer=true ;;
-                  "$id")        hacer=true ;;
-                  todos)        [ "$pub" != "${fecha}_${hh}" ] && hacer=true ;;
-                esac
-                ;;
-              schedule)
-                [ "$pub" != "${fecha}_${hh}" ] && hacer=true
-                ;;
-            esac
+            if [ "$EVENTO" = "workflow_dispatch" ]; then
+              if [ "$MODELO" = "todos" ] || [ "$MODELO" = "$id" ]; then hacer=true; fi
+            elif [ "$EVENTO" = "schedule" ] && [ "$modelo_cron" = "$id" ]; then
+              if [ "$pub" = "${fecha}_${hh}" ]; then
+                echo "$id: corrida $fecha ${hh}Z ya publicada; nada que hacer"
+              else
+                hacer=true
+              fi
+            fi
 
             echo "$id=$hacer" >> "$GITHUB_OUTPUT"
             echo "d_$id=$fecha" >> "$GITHUB_OUTPUT"
             if [ "$hacer" = "true" ]; then publicar=true; fi
-            echo "$id: hacer=$hacer | esperada=${fecha}_${hh} | publicada='${pub}'"
+            echo "$id: hacer=$hacer (corrida $fecha ${hh}Z, publicada='$pub')"
           }
 
           evaluar cams00 cams_00 0  "$DISP_CAMS00"
@@ -131,16 +129,15 @@ jobs:
           esac
 
           echo "publicar=$publicar" >> "$GITHUB_OUTPUT"
-          echo "publicar=$publicar"
 
   # ---------------------------------------------------------------------------
-  # Solo se ejecuta si hay algo para generar (o republicar el sitio).
+  # Solo se ejecuta si hay una corrida para generar (o solo republicar el sitio).
   # ---------------------------------------------------------------------------
   generar:
     needs: plan
     if: needs.plan.outputs.publicar == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -152,14 +149,13 @@ jobs:
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       ADS_API_KEY: ${{ secrets.ADS_API_KEY }}
       MPLBACKEND: Agg
-      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Descargar repositorio
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
       - name: Configurar Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
@@ -178,7 +174,7 @@ jobs:
 
       - name: Configurar CAMS
         run: |
-          test -n "$ADS_API_KEY" || { echo "::error::Falta el secreto ADS_API_KEY"; exit 1; }
+          test -n "$ADS_API_KEY" || { echo "Falta ADS_API_KEY"; exit 1; }
           printf 'url: https://ads.atmosphere.copernicus.eu/api\nkey: %s\n' "$ADS_API_KEY" > "$HOME/.cdsapirc"
           chmod 600 "$HOME/.cdsapirc"
 
@@ -186,43 +182,15 @@ jobs:
         run: |
           set -e
           for f in run_iuvpy.py drive_sync.py requirements.txt scripts/gfs_iuv.py scripts/cams_iuv.py assets/Departamentos_Paraguay.shp assets/Departamentos_Paraguay.shx assets/Departamentos_Paraguay.dbf assets/Departamentos_Paraguay.prj assets/NORTE.png site/index.html; do
-            test -f "$f" || { echo "::error::Falta archivo: $f"; exit 1; }
+            test -f "$f" || { echo "Falta archivo: $f"; exit 1; }
           done
           for v in GOOGLE_DRIVE_FOLDER_ID GOOGLE_REFRESH_TOKEN GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET; do
-            test -n "${!v}" || { echo "::error::Falta secreto: $v"; exit 1; }
+            test -n "${!v}" || { echo "Falta secreto: $v"; exit 1; }
           done
 
-      # Prueba rápida del token de Google (5 s). Si está vencido/revocado, falla YA con un mensaje
-      # claro en vez de gastar 1 hora en reintentos. Causa típica: app OAuth en modo "Testing"
-      # -> el refresh token caduca a los 7 días (invalid_grant).
-      - name: Probar acceso a Google Drive
-        shell: bash
-        run: |
-          resp=$(curl -sS --max-time 30 -X POST https://oauth2.googleapis.com/token \
-            --data-urlencode "client_id=$GOOGLE_CLIENT_ID" \
-            --data-urlencode "client_secret=$GOOGLE_CLIENT_SECRET" \
-            --data-urlencode "refresh_token=$GOOGLE_REFRESH_TOKEN" \
-            --data-urlencode "grant_type=refresh_token" || true)
-          if echo "$resp" | jq -e '.access_token' >/dev/null 2>&1; then
-            echo "Token de Google OK"
-          else
-            err=$(echo "$resp" | jq -r '.error // "sin_respuesta"' 2>/dev/null || echo "sin_respuesta")
-            desc=$(echo "$resp" | jq -r '.error_description // ""' 2>/dev/null || echo "")
-            echo "::error title=Token de Google inválido::$err $desc"
-            {
-              echo "### ❌ Token de Google inválido: \`$err\`"
-              echo "$desc"
-              echo ""
-              echo "Si es \`invalid_grant\`: generá un refresh token nuevo y actualizá el secreto GOOGLE_REFRESH_TOKEN."
-              echo "Para que no vuelva a caducar, pasá la app OAuth de 'Testing' a 'In production' en Google Cloud Console."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-      # Reintentos cortos (el plan ya calcula bien la fecha y el siguiente cron repara lo que falte).
+      # Hasta 3 intentos por modelo (10 min entre intentos) por si el dato se demora un poco.
       - name: Generar modelos
         id: modelos
-        shell: bash
         env:
           HACER_CAMS00: ${{ needs.plan.outputs.cams00 }}
           HACER_GFS12: ${{ needs.plan.outputs.gfs12 }}
@@ -230,56 +198,39 @@ jobs:
           FECHA_CAMS00: ${{ needs.plan.outputs.d_cams00 }}
           FECHA_GFS12: ${{ needs.plan.outputs.d_gfs12 }}
           FECHA_CAMS12: ${{ needs.plan.outputs.d_cams12 }}
-          INTENTOS: "3"
-          ESPERA_SEG: "240"      # 4 min entre intentos
-          LIMITE_INTENTO: "25m"  # tope por intento (la cola de ADS puede tardar)
         run: |
-          mkdir -p logs
           modelos=0
           exitos=0
 
-          correr() {  # $1=modelo  $2=hora Z  $3=fecha de corrida  $4=etiqueta  $5=id de log
-            local modelo="$1" hora="$2" fecha="$3" etiqueta="$4" log="logs/$5.log" intento
-            : > "$log"
-            for intento in $(seq 1 "$INTENTOS"); do
-              echo "::group::$etiqueta, corrida $fecha (intento $intento/$INTENTOS)"
-              echo "=== intento $intento $(date -u +%FT%TZ) ===" >> "$log"
-              if IUVPY_MODEL="$modelo" RUN_HOUR="$hora" RUN_DATE="$fecha" \
-                   timeout "$LIMITE_INTENTO" python -u run_iuvpy.py 2>&1 | tee -a "$log"; then
+          correr() {  # $1=modelo  $2=hora Z  $3=fecha de corrida  $4=etiqueta
+            local intento
+            for intento in 1 2 3; do
+              echo "::group::$4, corrida $3 (intento $intento)"
+              if IUVPY_MODEL="$1" RUN_HOUR="$2" RUN_DATE="$3" python run_iuvpy.py; then
                 echo "::endgroup::"
-                echo "- ✅ $etiqueta (corrida $fecha) generado en el intento $intento" >> "$GITHUB_STEP_SUMMARY"
                 return 0
               fi
               echo "::endgroup::"
-              if [ "$intento" -lt "$INTENTOS" ]; then
-                echo "Falló; reintento en $((ESPERA_SEG / 60)) min"
-                sleep "$ESPERA_SEG"
+              if [ "$intento" -lt 3 ]; then
+                echo "Falló; reintento en 10 min"
+                sleep 600
               fi
             done
-
-            local ultima
-            ultima=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | cut -c1-300)
-            echo "::error title=$etiqueta falló::corrida $fecha, $INTENTOS intentos. Último mensaje: $ultima"
-            {
-              echo "### ❌ $etiqueta (corrida $fecha) falló tras $INTENTOS intentos"
-              echo '```'
-              tail -n 40 "$log"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::$4 (corrida $3) falló tras 3 intentos"
             return 1
           }
 
           if [ "$HACER_CAMS00" = "true" ]; then
             modelos=$(( modelos + 1 ))
-            if correr cams 00 "$FECHA_CAMS00" "CAMS 00Z" cams00; then exitos=$(( exitos + 1 )); fi
+            if correr cams 00 "$FECHA_CAMS00" "CAMS 00Z"; then exitos=$(( exitos + 1 )); fi
           fi
           if [ "$HACER_GFS12" = "true" ]; then
             modelos=$(( modelos + 1 ))
-            if correr gfs 12 "$FECHA_GFS12" "GFS 12Z" gfs12; then exitos=$(( exitos + 1 )); fi
+            if correr gfs 12 "$FECHA_GFS12" "GFS 12Z"; then exitos=$(( exitos + 1 )); fi
           fi
           if [ "$HACER_CAMS12" = "true" ]; then
             modelos=$(( modelos + 1 ))
-            if correr cams 12 "$FECHA_CAMS12" "CAMS 12Z" cams12; then exitos=$(( exitos + 1 )); fi
+            if correr cams 12 "$FECHA_CAMS12" "CAMS 12Z"; then exitos=$(( exitos + 1 )); fi
           fi
 
           # Se publica si no había modelos (push/solo_sitio) o si al menos uno salió bien.
@@ -332,18 +283,10 @@ jobs:
         if: steps.modelos.outputs.desplegar == 'true'
         run: echo "IUVPY publicado en ${{ steps.deployment.outputs.page_url }}"
 
-      # Guarda los logs completos para poder descargarlos si algo falla.
-      - name: Subir logs
-        if: always() && hashFiles('logs/*.log') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs-iuvpy-${{ github.run_number }}
-          path: logs/
-          retention-days: 5
-
-      # Se publica lo que sí salió bien, pero el run queda en ROJO si algún modelo falló.
+      # Se publica lo que sí salió bien, pero el run queda en ROJO si algún modelo falló,
+      # para que GitHub te avise por email.
       - name: Marcar falla si algún modelo falló
         if: steps.modelos.outputs.fallos == '1'
         run: |
-          echo "::error::Algún modelo no se pudo generar; mirá el Summary del run y el paso 'Generar modelos'."
+          echo "::error::Algún modelo no se pudo generar; revisá el paso 'Generar modelos'."
           exit 1
