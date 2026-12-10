@@ -1,6 +1,5 @@
 import os, sys, glob, json, shutil, subprocess
 from datetime import datetime, timezone
-from drive_sync import service, FOLDER_ID, ensure_folder, download_dem, download_site_state, upload_file
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 OUTPUT = os.path.join(REPO, "output")
@@ -11,7 +10,7 @@ os.makedirs(MAPS, exist_ok=True)
 
 model = os.environ.get("IUVPY_MODEL", "").lower()
 run_date = os.environ.get("RUN_DATE", datetime.now(timezone.utc).strftime("%Y%m%d"))
-run_hour = os.environ.get("RUN_HOUR", "12")
+run_hour = os.environ.get("RUN_HOUR", "12").zfill(2)
 
 if model not in ("gfs", "cams"):
     raise ValueError("IUVPY_MODEL debe ser gfs o cams")
@@ -20,9 +19,11 @@ if model == "gfs":
 elif run_hour not in ("00", "12"):
     raise ValueError("RUN_HOUR CAMS debe ser 00 o 12")
 
-# Pull latest published maps from Drive so every deployment keeps the other models.
-api, web_folder_id = download_site_state(MAPS, SITE)
-download_dem(os.path.join(OUTPUT, "DEM_PY.tif"))
+# El estado previo (mapas de los otros modelos + status.json) lo restaura el workflow
+# con restore_site.py ANTES de correr; el DEM lo deja el workflow en output/DEM_PY.tif.
+dem = os.path.join(OUTPUT, "DEM_PY.tif")
+if not os.path.isfile(dem) or os.path.getsize(dem) == 0:
+    raise FileNotFoundError(f"Falta el DEM: {dem} (el workflow lo baja del release 'data')")
 
 env = os.environ.copy()
 env["IUVPY_OUTPUT_DIR"] = OUTPUT
@@ -46,26 +47,21 @@ else:
 
 if not os.path.isfile(png_pattern):
     raise FileNotFoundError(f"No se generó el mapa esperado: {png_pattern}")
-zip_files = glob.glob(zip_pattern)
-if not zip_files:
+if not glob.glob(zip_pattern):
     raise FileNotFoundError(f"No se generó el ZIP de corrida: {zip_pattern}")
 
-# Copy current map to the static site and upload the run archive + latest map to Drive.
-site_map = os.path.join(MAPS, web_name)
-shutil.copy2(png_pattern, site_map)
-archive_name = os.path.basename(zip_files[0])
-upload_file(api, zip_files[0], archive_name, FOLDER_ID)
-upload_file(api, site_map, web_name, web_folder_id)
+# Copiar el mapa nuevo al sitio estático (el ZIP lo sube el workflow como artefacto).
+shutil.copy2(png_pattern, os.path.join(MAPS, web_name))
 
 status_path = os.path.join(SITE, "status.json")
+status = {}
 if os.path.exists(status_path):
     try:
         with open(status_path, encoding="utf-8") as f:
             status = json.load(f)
     except Exception:
         status = {}
-else:
-    status = {}
+
 status[model + ("_" + run_hour if model == "cams" else "")] = {
     "label": model_label,
     "run_date": run_date,
@@ -73,7 +69,10 @@ status[model + ("_" + run_hour if model == "cams" else "")] = {
     "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     "image": "maps/" + web_name,
 }
-with open(status_path, "w", encoding="utf-8") as f:
+
+tmp = status_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(status, f, ensure_ascii=False, indent=2)
-upload_file(api, status_path, "status.json", web_folder_id)
-print("IUVPY finalizado; mapa publicado y corrida archivada en Drive.")
+os.replace(tmp, status_path)
+
+print(f"IUVPY finalizado: {model_label} corrida {run_date}; mapa listo para publicar.")
